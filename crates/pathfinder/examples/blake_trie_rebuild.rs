@@ -25,16 +25,18 @@
 //! not exist yet; all trie nodes are written to it, to also measure the cost
 //! of persisting them. Set `RAYON_NUM_THREADS` to limit the number of threads.
 
+use std::collections::HashMap;
 use std::io::Write as _;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use bitvec::prelude::{BitVec, Msb0};
 use pathfinder_common::hash::{FeltHash, PedersenHash, PoseidonHash};
 use pathfinder_common::{
     calculate_class_commitment_leaf_hash,
@@ -52,9 +54,9 @@ use pathfinder_common::{
 };
 use pathfinder_crypto::Felt;
 use pathfinder_merkle_tree::contract_state::calculate_contract_state_hash;
+#[cfg(doc)]
 use pathfinder_merkle_tree::tree::MerkleTree;
-use pathfinder_storage::{StoredNode, TrieStorageIndex, TrieUpdate};
-use rayon::prelude::*;
+use pathfinder_storage::{Node, NodeRef, RootIndexUpdate, TrieStorageIndex, TrieUpdate};
 use starknet_types_core::felt::Felt as CoreFelt;
 use starknet_types_core::hash::{Blake2Felt252, StarkHash};
 
@@ -68,8 +70,8 @@ fn main() -> anyhow::Result<()> {
     let out = args.next().map(PathBuf::from);
 
     let report = match scheme.as_str() {
-        "legacy" => rebuild::<Legacy>(&db, out.as_deref())?,
-        "blake2s" => rebuild::<Blake2s>(&db, out.as_deref())?,
+        "legacy" => rebuild::<Legacy>(&db, out.as_deref(), FLUSH_NODES)?,
+        "blake2s" => rebuild::<Blake2s>(&db, out.as_deref(), FLUSH_NODES)?,
         _ => anyhow::bail!(USAGE),
     };
 
@@ -99,8 +101,9 @@ trait Scheme {
     type StorageHash: FeltHash;
     /// Node hash of the classes trie.
     type ClassHash: FeltHash;
-    /// Path of the leaf for storage key `key` in a storage trie.
-    fn storage_leaf_path(key: Felt) -> BitVec<u8, Msb0>;
+    /// Path of the leaf for storage key `key` in a storage trie, as a
+    /// [path_key].
+    fn storage_leaf_key(key: Felt) -> Felt;
     /// Leaf of the contracts trie.
     fn contract_leaf(class_hash: Felt, storage_root: Felt, nonce: Felt) -> Felt;
     /// Global state root.
@@ -115,8 +118,8 @@ impl Scheme for Legacy {
     type StorageHash = PedersenHash;
     type ClassHash = PoseidonHash;
 
-    fn storage_leaf_path(key: Felt) -> BitVec<u8, Msb0> {
-        key.view_bits().to_bitvec()
+    fn storage_leaf_key(key: Felt) -> Felt {
+        path_key(key)
     }
 
     fn contract_leaf(class_hash: Felt, storage_root: Felt, nonce: Felt) -> Felt {
@@ -165,11 +168,8 @@ impl Scheme for Blake2s {
     type StorageHash = Blake2sHash;
     type ClassHash = Blake2sHash;
 
-    fn storage_leaf_path(key: Felt) -> BitVec<u8, Msb0> {
-        // `view_bits` returns the low 251 bits.
-        from_core(Blake2Felt252::hash_single(&to_core(key)))
-            .view_bits()
-            .to_bitvec()
+    fn storage_leaf_key(key: Felt) -> Felt {
+        path_key(from_core(Blake2Felt252::hash_single(&to_core(key))))
     }
 
     fn contract_leaf(class_hash: Felt, storage_root: Felt, nonce: Felt) -> Felt {
@@ -198,37 +198,43 @@ fn from_core(felt: CoreFelt) -> Felt {
 // Loading the flat state
 // ---------------------------------------------------------------------------
 
+/// Upper bound on the storage leaves waiting for, or in, a storage trie build.
+/// The reader stops when it is reached. A single contract above the bound is
+/// still built, alone.
+const MAX_IN_FLIGHT_LEAVES: usize = 16_000_000;
+
+/// Trie nodes a builder keeps before writing a finished subtree to the output
+/// database.
+const FLUSH_NODES: usize = 1_000_000;
+
 #[derive(Default)]
 struct Contract {
-    address: Felt,
     class_hash: Felt,
     nonce: Felt,
-    /// Non-zero storage values, as `(key, value)`.
-    storage: Vec<(Felt, Felt)>,
+    storage_root: Felt,
 }
 
-struct State {
+/// Everything but the storage, which is streamed (see [build_storage_tries]).
+struct Metadata {
     tip: BlockNumber,
     version: StarknetVersion,
     header_state_commitment: Felt,
-    /// Sorted by the number of storage leaves, largest first.
-    contracts: Vec<Contract>,
+    contract_by_id: HashMap<i64, Felt>,
+    contracts: HashMap<Felt, Contract>,
     /// `(sierra class hash, compiled class hash)`.
     classes: Vec<(Felt, Felt)>,
 }
 
-/// Reads the latest value of every key from the flat state tables.
+fn open(db: &Path) -> anyhow::Result<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Opening {}", db.display()))
+}
+
+/// Reads the latest nonce and class hash of every contract and the classes.
 ///
 /// Rows are read in index order, so for each key the last row read is the
 /// latest one.
-fn load_state(db: &Path) -> anyhow::Result<State> {
-    use std::collections::HashMap;
-
-    use rusqlite::OpenFlags;
-
-    let conn = rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("Opening {}", db.display()))?;
-
+fn load_metadata(conn: &rusqlite::Connection) -> anyhow::Result<Metadata> {
     let (tip, header_state_commitment, version) = conn
         .query_row(
             "SELECT number, state_commitment, version FROM block_headers ORDER BY number DESC \
@@ -244,7 +250,6 @@ fn load_state(db: &Path) -> anyhow::Result<State> {
         )
         .context("Reading the latest block header")?;
 
-    let mut contracts: HashMap<Felt, Contract> = HashMap::new();
     let mut contract_by_id: HashMap<i64, Felt> = HashMap::new();
     {
         let mut stmt = conn.prepare("SELECT id, contract_address FROM contract_addresses")?;
@@ -253,40 +258,8 @@ fn load_state(db: &Path) -> anyhow::Result<State> {
             contract_by_id.insert(row.get(0)?, felt(row.get_ref(1)?.as_blob()?)?);
         }
     }
-    let contract_by_id = |id: i64| {
-        contract_by_id
-            .get(&id)
-            .copied()
-            .with_context(|| format!("Unknown contract address id {id}"))
-    };
 
-    // Storage. Rows of one key are adjacent, so a repeated key replaces the
-    // last value pushed.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT su.contract_address_id, sa.storage_address, su.storage_value
-             FROM storage_updates su
-                 INDEXED BY storage_updates_contract_address_id_storage_address_id_block_number
-             CROSS JOIN storage_addresses sa ON sa.id = su.storage_address_id
-             ORDER BY su.contract_address_id, su.storage_address_id, su.block_number",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut count = 0u64;
-        while let Some(row) = rows.next()? {
-            let address = contract_by_id(row.get(0)?)?;
-            let key = felt(row.get_ref(1)?.as_blob()?)?;
-            let value = felt(row.get_ref(2)?.as_blob()?)?;
-            let storage = &mut contracts.entry(address).or_default().storage;
-            match storage.last_mut() {
-                Some((last_key, last_value)) if *last_key == key => *last_value = value,
-                _ => storage.push((key, value)),
-            }
-            count += 1;
-            if count.is_multiple_of(50_000_000) {
-                eprintln!("Read {count} storage rows");
-            }
-        }
-    }
+    let mut contracts: HashMap<Felt, Contract> = HashMap::new();
 
     // Nonces.
     {
@@ -296,7 +269,7 @@ fn load_state(db: &Path) -> anyhow::Result<State> {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let address = contract_by_id(row.get(0)?)?;
+            let address = contract_address(&contract_by_id, row.get(0)?)?;
             contracts.entry(address).or_default().nonce = felt(row.get_ref(1)?.as_blob()?)?;
         }
     }
@@ -332,28 +305,21 @@ fn load_state(db: &Path) -> anyhow::Result<State> {
         }
     }
 
-    let mut contracts: Vec<Contract> = contracts
-        .into_iter()
-        .map(|(address, mut contract)| {
-            contract.address = address;
-            // A zero value means the key was deleted.
-            contract.storage.retain(|(_, value)| *value != Felt::ZERO);
-            // Drop the spare capacity left by `Vec` growth and deleted keys.
-            contract.storage.shrink_to_fit();
-            contract
-        })
-        .collect();
-    // Largest first, so the slowest tries start early and the top of the list
-    // can be reported.
-    contracts.sort_by_key(|c| std::cmp::Reverse(c.storage.len()));
-
-    Ok(State {
+    Ok(Metadata {
         tip: BlockNumber::new(u64::try_from(tip)?).context("Block number out of range")?,
         version: StarknetVersion::from_u32(version),
         header_state_commitment: felt(&header_state_commitment)?,
+        contract_by_id,
         contracts,
         classes: classes.into_iter().collect(),
     })
+}
+
+fn contract_address(contract_by_id: &HashMap<i64, Felt>, id: i64) -> anyhow::Result<Felt> {
+    contract_by_id
+        .get(&id)
+        .copied()
+        .with_context(|| format!("Unknown contract address id {id}"))
 }
 
 /// Decodes a felt stored as a big-endian blob, possibly without leading zeros.
@@ -364,38 +330,298 @@ fn felt(blob: &[u8]) -> anyhow::Result<Felt> {
     Felt::from_be_bytes(bytes).context("Felt out of range")
 }
 
+/// Counts the storage leaves held by storage trie builds, to bound memory.
+#[derive(Default)]
+struct InFlight {
+    leaves: Mutex<usize>,
+    released: Condvar,
+}
+
+impl InFlight {
+    fn acquire(&self, leaves: usize) {
+        let mut in_flight = self.leaves.lock().unwrap();
+        while *in_flight > 0 && *in_flight + leaves > MAX_IN_FLIGHT_LEAVES {
+            in_flight = self.released.wait(in_flight).unwrap();
+        }
+        *in_flight += leaves;
+    }
+
+    fn release(&self, leaves: usize) {
+        *self.leaves.lock().unwrap() -= leaves;
+        self.released.notify_all();
+    }
+}
+
+/// Streams the storage of all contracts, contract by contract, and builds each
+/// contract's storage trie on the rayon pool as soon as its rows are read.
+fn build_storage_tries<S: Scheme>(
+    conn: &rusqlite::Connection,
+    contract_by_id: &HashMap<i64, Felt>,
+    sink: Option<&SyncSender<WriteRequest>>,
+    flush_nodes: usize,
+) -> anyhow::Result<Vec<StorageTrieResult>> {
+    let results = Mutex::new(Vec::new());
+    let in_flight = InFlight::default();
+    let done = AtomicUsize::new(0);
+
+    // `in_place_scope` runs the reader on this thread, outside the pool, so
+    // waiting for builds to finish never blocks a worker.
+    rayon::in_place_scope(|scope| -> anyhow::Result<()> {
+        let submit = |address: Felt, mut storage: Vec<(Felt, Felt)>| {
+            // A zero value means the key was deleted.
+            storage.retain(|(_, value)| *value != Felt::ZERO);
+            let leaves = storage.len();
+            in_flight.acquire(leaves);
+            let (results, in_flight, done) = (&results, &in_flight, &done);
+            scope.spawn(move |_| {
+                let started = Instant::now();
+                let result = build_trie::<S::StorageHash>(
+                    storage
+                        .into_iter()
+                        .map(|(key, value)| (S::storage_leaf_key(key), value))
+                        .collect(),
+                    Trie::Storage,
+                    sink,
+                    flush_nodes,
+                )
+                .map(|(root, nodes)| StorageTrieResult {
+                    address,
+                    leaves,
+                    root,
+                    nodes,
+                    time: started.elapsed(),
+                });
+                in_flight.release(leaves);
+                results.lock().unwrap().push(result);
+
+                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(100_000) {
+                    eprintln!("Built {done} storage tries");
+                }
+            });
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT su.contract_address_id, sa.storage_address, su.storage_value
+             FROM storage_updates su
+                 INDEXED BY storage_updates_contract_address_id_storage_address_id_block_number
+             CROSS JOIN storage_addresses sa ON sa.id = su.storage_address_id
+             ORDER BY su.contract_address_id, su.storage_address_id, su.block_number",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut current: Option<i64> = None;
+        let mut storage: Vec<(Felt, Felt)> = Vec::new();
+        let mut count = 0u64;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if current != Some(id) {
+                if let Some(previous) = current {
+                    submit(
+                        contract_address(contract_by_id, previous)?,
+                        std::mem::take(&mut storage),
+                    );
+                }
+                current = Some(id);
+            }
+            // Rows of one key are adjacent, so a repeated key replaces the
+            // last value pushed.
+            let key = felt(row.get_ref(1)?.as_blob()?)?;
+            let value = felt(row.get_ref(2)?.as_blob()?)?;
+            match storage.last_mut() {
+                Some((last_key, last_value)) if *last_key == key => *last_value = value,
+                _ => storage.push((key, value)),
+            }
+            count += 1;
+            if count.is_multiple_of(50_000_000) {
+                eprintln!("Read {count} storage rows");
+            }
+        }
+        if let Some(previous) = current {
+            submit(contract_address(contract_by_id, previous)?, storage);
+        }
+        Ok(())
+    })?;
+
+    results.into_inner().unwrap().into_iter().collect()
+}
+
 // ---------------------------------------------------------------------------
 // Building the tries
 // ---------------------------------------------------------------------------
 
-/// The tries are built from an empty tree with every leaf in memory, so the
-/// storage is never read.
-struct NoStorage;
-
-impl pathfinder_merkle_tree::storage::Storage for NoStorage {
-    fn get(&self, _: TrieStorageIndex) -> anyhow::Result<Option<StoredNode>> {
-        Ok(None)
-    }
-
-    fn hash(&self, _: TrieStorageIndex) -> anyhow::Result<Option<Felt>> {
-        Ok(None)
-    }
-
-    fn leaf(&self, _: &bitvec::slice::BitSlice<u8, Msb0>) -> anyhow::Result<Option<Felt>> {
-        Ok(None)
-    }
+/// The leaf at the 251-bit path of `felt`, as a felt, so that sorting keys
+/// sorts paths.
+fn path_key(felt: Felt) -> Felt {
+    Felt::from_bits(felt.view_bits()).expect("251 bits fit in a felt")
 }
 
-/// Builds a trie from its leaves and returns the trie update holding all its
-/// nodes.
+/// Builds a trie from its leaves, as `(path key, value)`, and returns its root
+/// and number of nodes. If `sink` is given, the nodes are written to the
+/// output database, in subtrees of at least `flush_nodes` nodes.
+///
+/// The leaves are sorted and the trie is built bottom-up, so beside the
+/// leaves only the nodes not yet written are held in memory.
 fn build_trie<H: FeltHash>(
-    leaves: impl IntoIterator<Item = (BitVec<u8, Msb0>, Felt)>,
-) -> anyhow::Result<TrieUpdate> {
-    let mut tree = MerkleTree::<H, 251>::empty();
-    for (path, value) in leaves {
-        tree.set(&NoStorage, path, value)?;
+    mut leaves: Vec<(Felt, Felt)>,
+    trie: Trie,
+    sink: Option<&SyncSender<WriteRequest>>,
+    flush_nodes: usize,
+) -> anyhow::Result<(Felt, usize)> {
+    leaves.retain(|(_, value)| *value != Felt::ZERO);
+    if leaves.is_empty() {
+        return Ok((Felt::ZERO, 0));
     }
-    tree.commit(&NoStorage)
+    leaves.sort_unstable_by_key(|(key, _)| *key);
+    // Equal keys could only come from colliding truncated hashes.
+    leaves.dedup_by_key(|(key, _)| *key);
+
+    let mut builder = TrieBuilder::<H> {
+        trie,
+        sink,
+        flush_nodes,
+        nodes: Vec::new(),
+        count: 0,
+        _hasher: PhantomData,
+    };
+    let (root, _) = builder.subtree(&leaves, 0)?;
+    drop(leaves);
+    if !builder.nodes.is_empty() {
+        builder.flush(0, root, false)?;
+    }
+    Ok((root, builder.count))
+}
+
+/// A request to the writer thread. If `reply` is given, the writer sends back
+/// the storage index of the update's root, the last node.
+struct WriteRequest {
+    trie: Trie,
+    update: TrieUpdate,
+    reply: Option<SyncSender<TrieStorageIndex>>,
+}
+
+struct TrieBuilder<'a, H> {
+    trie: Trie,
+    sink: Option<&'a SyncSender<WriteRequest>>,
+    flush_nodes: usize,
+    /// Nodes not written yet, children before parents, like
+    /// [TrieUpdate::nodes_added]. Empty without a sink.
+    nodes: Vec<(Felt, Node)>,
+    count: usize,
+    _hasher: PhantomData<H>,
+}
+
+impl<H: FeltHash> TrieBuilder<'_, H> {
+    /// Builds the subtree of `leaves`, which are sorted and share their first
+    /// `depth` bits. Returns its hash and, unless it is a leaf, a reference to
+    /// its root node, as in [MerkleTree::commit].
+    fn subtree(
+        &mut self,
+        leaves: &[(Felt, Felt)],
+        depth: usize,
+    ) -> anyhow::Result<(Felt, Option<NodeRef>)> {
+        if depth == 251 {
+            anyhow::ensure!(leaves.len() == 1, "Duplicate leaf");
+            return Ok((leaves[0].1, None));
+        }
+
+        let start = self.nodes.len();
+        let first = leaves[0].0.view_bits();
+        let last = leaves[leaves.len() - 1].0.view_bits();
+        let common = first[depth..]
+            .iter()
+            .zip(last[depth..].iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let (hash, node) = if common > 0 {
+            let path = first[depth..depth + common].to_bitvec();
+            let (child_hash, child) = self.subtree(leaves, depth + common)?;
+            let mut length = [0u8; 32];
+            length[31] = common as u8;
+            let hash = H::hash(child_hash, Felt::from_bits(&path)?)
+                + Felt::from_be_bytes(length).expect("Length fits in a felt");
+            let node = match child {
+                None => Node::LeafEdge { path },
+                Some(child) => Node::Edge { child, path },
+            };
+            (hash, node)
+        } else {
+            let split = leaves.partition_point(|(key, _)| !key.view_bits()[depth]);
+            let (left_hash, left) = self.subtree(&leaves[..split], depth + 1)?;
+            let (right_hash, right) = self.subtree(&leaves[split..], depth + 1)?;
+            let node = match (left, right) {
+                (None, None) => Node::LeafBinary,
+                (Some(left), Some(right)) => Node::Binary { left, right },
+                _ => anyhow::bail!("Children of a binary node at different depths"),
+            };
+            (H::hash(left_hash, right_hash), node)
+        };
+
+        self.count += 1;
+        if self.sink.is_none() {
+            // Nothing is written, so the reference is never used.
+            return Ok((hash, Some(NodeRef::Index(0))));
+        }
+        self.nodes.push((hash, node));
+        if self.nodes.len() - start >= self.flush_nodes {
+            let index = self.flush(start, hash, true)?.context("No root index")?;
+            return Ok((hash, Some(NodeRef::StorageIndex(index))));
+        }
+        Ok((hash, Some(NodeRef::Index(self.nodes.len() - 1))))
+    }
+
+    /// Writes the nodes from `start` on, the subtree whose root is the last
+    /// node, and waits for the root's storage index if `wait` is set.
+    fn flush(
+        &mut self,
+        start: usize,
+        root: Felt,
+        wait: bool,
+    ) -> anyhow::Result<Option<TrieStorageIndex>> {
+        let sink = self.sink.context("Flushing without a sink")?;
+        let rebase = |node_ref: NodeRef| match node_ref {
+            NodeRef::Index(index) => NodeRef::Index(index - start),
+            stored => stored,
+        };
+        let nodes_added = self
+            .nodes
+            .drain(start..)
+            .map(|(hash, node)| {
+                let node = match node {
+                    Node::Binary { left, right } => Node::Binary {
+                        left: rebase(left),
+                        right: rebase(right),
+                    },
+                    Node::Edge { child, path } => Node::Edge {
+                        child: rebase(child),
+                        path,
+                    },
+                    leaf => leaf,
+                };
+                (hash, node)
+            })
+            .collect();
+        let (reply, index) = if wait {
+            let (sender, receiver) = sync_channel(1);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        sink.send(WriteRequest {
+            trie: self.trie,
+            update: TrieUpdate {
+                nodes_added,
+                nodes_removed: Vec::new(),
+                root_commitment: root,
+            },
+            reply,
+        })
+        .context("Writer thread stopped")?;
+        match index {
+            Some(index) => index.recv().context("Writer thread stopped").map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -408,7 +634,7 @@ enum Trie {
 /// Sends tries to the writer thread; joining it returns the time spent
 /// writing.
 type Writer = (
-    SyncSender<(Trie, TrieUpdate)>,
+    SyncSender<WriteRequest>,
     JoinHandle<anyhow::Result<Duration>>,
 );
 
@@ -425,22 +651,35 @@ fn spawn_writer(out: &Path, block: BlockNumber) -> anyhow::Result<Writer> {
         .migrate()?
         .create_pool(NonZeroU32::new(1).unwrap())?;
 
-    // The bound counts tries, not nodes, and the largest tries come first, so
-    // keep it small: a full queue of large tries could hold gigabytes.
-    let (sender, receiver) = sync_channel::<(Trie, TrieUpdate)>(4);
+    // Every request holds at most about `2 * FLUSH_NODES` nodes.
+    let (sender, receiver) = sync_channel::<WriteRequest>(4);
     let handle = std::thread::spawn(move || {
         const NODES_PER_COMMIT: usize = 1_000_000;
         let mut connection = storage.connection()?;
         let mut tx = connection.transaction()?;
         let mut busy = Duration::ZERO;
         let mut nodes_since_commit = 0;
-        for (trie, update) in receiver {
+        for WriteRequest {
+            trie,
+            update,
+            reply,
+        } in receiver
+        {
             let started = Instant::now();
-            match trie {
+            // Pathfinder's table names: `trie_contracts` holds the storage
+            // tries and `trie_storage` the contracts trie.
+            let root = match trie {
                 Trie::Storage => tx.insert_contract_trie(&update, block)?,
                 Trie::Contracts => tx.insert_storage_trie(&update, block)?,
                 Trie::Classes => tx.insert_class_trie(&update, block)?,
             };
+            if let Some(reply) = reply {
+                let RootIndexUpdate::Updated(index) = root else {
+                    anyhow::bail!("Subtree root was not inserted");
+                };
+                // The builder only stops listening if it failed.
+                let _ = reply.send(index);
+            }
             nodes_since_commit += update.nodes_added.len();
             if nodes_since_commit >= NODES_PER_COMMIT {
                 tx.commit()?;
@@ -457,112 +696,71 @@ fn spawn_writer(out: &Path, block: BlockNumber) -> anyhow::Result<Writer> {
     Ok((sender, handle))
 }
 
-fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>) -> anyhow::Result<Report> {
+fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>, flush_nodes: usize) -> anyhow::Result<Report> {
     let started = Instant::now();
-    let mut state = load_state(db)?;
+    let conn = open(db)?;
+    let metadata = load_metadata(&conn)?;
     let load_time = started.elapsed();
     eprintln!(
-        "Loaded state at block {} in {:.1}s: {} contracts, {} storage leaves, {} classes",
-        state.tip,
+        "Loaded metadata at block {} in {:.1}s: {} contracts with a nonce or class, {} classes",
+        metadata.tip,
         load_time.as_secs_f64(),
-        state.contracts.len(),
-        state
-            .contracts
-            .iter()
-            .map(|c| c.storage.len())
-            .sum::<usize>(),
-        state.classes.len()
+        metadata.contracts.len(),
+        metadata.classes.len()
     );
 
     // The output database is created before the timer starts.
-    let writer = out.map(|out| spawn_writer(out, state.tip)).transpose()?;
-    let sender = writer.as_ref().map(|(sender, _)| sender.clone());
-    let send = |trie: Trie, update: TrieUpdate| -> anyhow::Result<()> {
-        if let Some(sender) = &sender {
-            if !update.nodes_added.is_empty() {
-                sender
-                    .send((trie, update))
-                    .context("Writer thread stopped")?;
-            }
-        }
-        Ok(())
-    };
+    let writer = out.map(|out| spawn_writer(out, metadata.tip)).transpose()?;
+    let sink = writer.as_ref().map(|(sender, _)| sender);
 
-    // Storage tries, one per contract, in parallel.
+    // Storage tries, read and built contract by contract.
     let started = Instant::now();
-    let done = AtomicUsize::new(0);
-    let storage_tries: Vec<StorageTrieResult> = state
-        .contracts
-        .par_iter_mut()
-        .with_max_len(1)
-        .map(|contract| {
-            let started = Instant::now();
-            // The leaves are not needed after the trie is built, so free them
-            // as soon as possible.
-            let storage = std::mem::take(&mut contract.storage);
-            let leaves = storage.len();
-            let update = build_trie::<S::StorageHash>(
-                storage
-                    .into_iter()
-                    .map(|(key, value)| (S::storage_leaf_path(key), value)),
-            )?;
-            let root = update.root_commitment;
-            let nodes = update.nodes_added.len();
-            send(Trie::Storage, update)?;
-
-            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if done.is_multiple_of(100_000) {
-                eprintln!("Built {done} storage tries");
-            }
-
-            Ok(StorageTrieResult {
-                leaves,
-                root,
-                nodes,
-                time: started.elapsed(),
-            })
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let mut storage_tries =
+        build_storage_tries::<S>(&conn, &metadata.contract_by_id, sink, flush_nodes)?;
     let storage_tries_time = started.elapsed();
 
     // Contracts trie.
     let started = Instant::now();
+    let mut contracts = metadata.contracts;
+    for trie in &storage_tries {
+        contracts.entry(trie.address).or_default().storage_root = trie.root;
+    }
     let mut contracts_without_class = 0;
-    let mut contract_leaves = Vec::with_capacity(state.contracts.len());
-    for (contract, trie) in state.contracts.iter().zip(&storage_tries) {
-        let is_system = ContractAddress(contract.address).is_system_contract();
-        if is_system && trie.root == Felt::ZERO {
+    let mut contract_leaves = Vec::with_capacity(contracts.len());
+    for (address, contract) in &contracts {
+        let is_system = ContractAddress(*address).is_system_contract();
+        if is_system && contract.storage_root == Felt::ZERO {
             // A system contract without storage has no leaf.
             continue;
         }
         if !is_system && contract.class_hash == Felt::ZERO {
             contracts_without_class += 1;
         }
-        let leaf = S::contract_leaf(contract.class_hash, trie.root, contract.nonce);
-        contract_leaves.push((contract.address.view_bits().to_bitvec(), leaf));
+        let leaf = S::contract_leaf(contract.class_hash, contract.storage_root, contract.nonce);
+        contract_leaves.push((path_key(*address), leaf));
     }
-    let update = build_trie::<S::StorageHash>(contract_leaves)?;
-    let storage_root = update.root_commitment;
-    let contracts_trie_nodes = update.nodes_added.len();
-    send(Trie::Contracts, update)?;
+    let (storage_root, contracts_trie_nodes) =
+        build_trie::<S::StorageHash>(contract_leaves, Trie::Contracts, sink, flush_nodes)?;
     let contracts_trie_time = started.elapsed();
 
     // Classes trie. Class leaves stay Poseidon in both schemes.
     let started = Instant::now();
-    let update = build_trie::<S::ClassHash>(state.classes.iter().map(|(sierra, casm)| {
-        let leaf = calculate_class_commitment_leaf_hash(CasmHash(*casm)).0;
-        (sierra.view_bits().to_bitvec(), leaf)
-    }))?;
-    let class_root = update.root_commitment;
-    let classes_trie_nodes = update.nodes_added.len();
-    send(Trie::Classes, update)?;
+    let class_leaves = metadata
+        .classes
+        .iter()
+        .map(|(sierra, casm)| {
+            let leaf = calculate_class_commitment_leaf_hash(CasmHash(*casm)).0;
+            (path_key(*sierra), leaf)
+        })
+        .collect();
+    let (class_root, classes_trie_nodes) =
+        build_trie::<S::ClassHash>(class_leaves, Trie::Classes, sink, flush_nodes)?;
     let classes_trie_time = started.elapsed();
 
-    let root = S::state_root(storage_root, class_root, state.version);
+    let root = S::state_root(storage_root, class_root, metadata.version);
 
     // Wait for the writer to finish.
     let started = Instant::now();
-    drop(sender);
     let writer_busy = match writer {
         Some((sender, handle)) => {
             drop(sender);
@@ -576,12 +774,11 @@ fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>) -> anyhow::Result<Report> {
     };
     let writer_wait_time = started.elapsed();
 
-    let largest = state
-        .contracts
+    storage_tries.sort_by_key(|t| std::cmp::Reverse(t.leaves));
+    let largest = storage_tries
         .iter()
-        .zip(&storage_tries)
         .take(10)
-        .map(|(contract, trie)| (contract.address, trie.leaves, trie.time))
+        .map(|trie| (trie.address, trie.leaves, trie.time))
         .collect();
 
     Ok(Report {
@@ -589,11 +786,11 @@ fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>) -> anyhow::Result<Report> {
         db: db.to_path_buf(),
         out: out.map(Path::to_path_buf),
         threads: rayon::current_num_threads(),
-        tip: state.tip,
-        contracts: state.contracts.len(),
+        tip: metadata.tip,
+        contracts: contracts.len(),
         contracts_without_class,
         storage_leaves: storage_tries.iter().map(|t| t.leaves).sum(),
-        classes: state.classes.len(),
+        classes: metadata.classes.len(),
         largest,
         load_time,
         storage_tries_time,
@@ -605,11 +802,12 @@ fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>) -> anyhow::Result<Report> {
         contracts_trie_nodes,
         classes_trie_nodes,
         root,
-        header_state_commitment: state.header_state_commitment,
+        header_state_commitment: metadata.header_state_commitment,
     })
 }
 
 struct StorageTrieResult {
+    address: Felt,
     leaves: usize,
     root: Felt,
     nodes: usize,
@@ -695,8 +893,12 @@ impl Report {
         );
 
         let _ = writeln!(s, "\n| Step | Seconds |\n|---|---|");
-        let _ = writeln!(s, "| Load state | {} |", secs(self.load_time));
-        let _ = writeln!(s, "| Storage tries | {} |", secs(self.storage_tries_time));
+        let _ = writeln!(s, "| Load metadata | {} |", secs(self.load_time));
+        let _ = writeln!(
+            s,
+            "| Storage tries (incl. reading storage) | {} |",
+            secs(self.storage_tries_time)
+        );
         let _ = writeln!(s, "| Contracts trie | {} |", secs(self.contracts_trie_time));
         let _ = writeln!(s, "| Classes trie | {} |", secs(self.classes_trie_time));
         let _ = writeln!(s, "| Wait for writer | {} |", secs(self.writer_wait_time));
@@ -743,7 +945,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use pathfinder_merkle_tree::starknet_state::update_starknet_state;
-    use pathfinder_storage::fake;
+    use pathfinder_storage::{fake, StoredNode};
 
     use super::*;
 
@@ -771,14 +973,15 @@ mod tests {
         );
         fake::fill(&storage, &blocks, Some(Box::new(update_starknet_state)));
 
-        let report = rebuild::<Legacy>(&db, None).unwrap();
+        let report = rebuild::<Legacy>(&db, None, FLUSH_NODES).unwrap();
         assert!(report.storage_leaves > 0);
         assert!(report.classes > 0);
         assert_eq!(report.root, report.header_state_commitment);
 
-        // Blake2s gives a different root, and persisting writes every node.
+        // Blake2s gives a different root, and persisting writes every node,
+        // also when it is written in many small subtrees.
         let out = dir.join("out.sqlite");
-        let report = rebuild::<Blake2s>(&db, Some(&out)).unwrap();
+        let report = rebuild::<Blake2s>(&db, Some(&out), 3).unwrap();
         assert_ne!(report.root, report.header_state_commitment);
         let stored: i64 = ["trie_contracts", "trie_storage", "trie_class"]
             .iter()
@@ -796,6 +999,113 @@ mod tests {
             report.storage_tries_nodes + report.contracts_trie_nodes + report.classes_trie_nodes
         );
 
+        // Every stored inner node links to children whose hashes give its own,
+        // so subtrees written separately were linked correctly.
+        let storage = pathfinder_storage::StorageBuilder::file(out.clone())
+            .migrate()
+            .unwrap()
+            .create_pool(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let mut connection = storage.connection().unwrap();
+        let tx = connection.transaction().unwrap();
+        let raw = rusqlite::Connection::open(&out).unwrap();
+        let mut checked = 0;
+        for table in ["trie_contracts", "trie_storage", "trie_class"] {
+            let node = |index| match table {
+                "trie_contracts" => tx.contract_trie_node(index),
+                "trie_storage" => tx.storage_trie_node(index),
+                _ => tx.class_trie_node(index),
+            };
+            let hash = |index| {
+                match table {
+                    "trie_contracts" => tx.contract_trie_node_hash(index),
+                    "trie_storage" => tx.storage_trie_node_hash(index),
+                    _ => tx.class_trie_node_hash(index),
+                }
+                .unwrap()
+                .unwrap()
+            };
+            let mut stmt = raw.prepare(&format!("SELECT idx FROM {table}")).unwrap();
+            let indices: Vec<i64> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for index in indices {
+                let index = TrieStorageIndex::new(u64::try_from(index).unwrap()).unwrap();
+                let expected = match node(index).unwrap().unwrap() {
+                    StoredNode::Binary { left, right } => {
+                        Blake2sHash::hash(hash(left), hash(right))
+                    }
+                    StoredNode::Edge { child, path } => {
+                        let mut length = [0u8; 32];
+                        length[31] = path.len() as u8;
+                        Blake2sHash::hash(hash(child), Felt::from_bits(&path).unwrap())
+                            + Felt::from_be_bytes(length).unwrap()
+                    }
+                    StoredNode::LeafBinary | StoredNode::LeafEdge { .. } => continue,
+                };
+                assert_eq!(hash(index), expected, "{table} node {index:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The bottom-up builder gives the same root and nodes as pathfinder's
+    /// [MerkleTree].
+    #[test]
+    fn builder_matches_merkle_tree() {
+        use pathfinder_merkle_tree::tree::MerkleTree;
+
+        struct NoStorage;
+
+        impl pathfinder_merkle_tree::storage::Storage for NoStorage {
+            fn get(&self, _: TrieStorageIndex) -> anyhow::Result<Option<StoredNode>> {
+                Ok(None)
+            }
+
+            fn hash(&self, _: TrieStorageIndex) -> anyhow::Result<Option<Felt>> {
+                Ok(None)
+            }
+
+            fn leaf(
+                &self,
+                _: &bitvec::slice::BitSlice<u8, bitvec::prelude::Msb0>,
+            ) -> anyhow::Result<Option<Felt>> {
+                Ok(None)
+            }
+        }
+
+        for count in [1u64, 2, 3, 10, 1000] {
+            // Spread keys, plus neighbours and both ends of the key space.
+            let mut leaves: Vec<(Felt, Felt)> = (0..count)
+                .map(|i| {
+                    let key = from_core(Blake2Felt252::hash_single(&CoreFelt::from(i)));
+                    (path_key(key), Felt::from_u64(i + 1))
+                })
+                .collect();
+            if count > 3 {
+                leaves[0].0 = Felt::ZERO;
+                leaves[1].0 = Felt::from_u64(1);
+                let mut max = [0xff; 32];
+                max[0] = 0x07;
+                leaves[2].0 = Felt::from_be_bytes(max).unwrap();
+            }
+
+            let mut tree = MerkleTree::<PedersenHash, 251>::empty();
+            for (key, value) in &leaves {
+                tree.set(&NoStorage, key.view_bits().to_bitvec(), *value)
+                    .unwrap();
+            }
+            let expected = tree.commit(&NoStorage).unwrap();
+
+            let (root, nodes) =
+                build_trie::<PedersenHash>(leaves, Trie::Storage, None, FLUSH_NODES).unwrap();
+            assert_eq!(root, expected.root_commitment, "{count} leaves");
+            assert_eq!(nodes, expected.nodes_added.len(), "{count} leaves");
+        }
     }
 }
