@@ -102,6 +102,7 @@ rstest = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
 serde_with = { workspace = true }
 starknet-gateway-test-fixtures = { path = "../gateway-test-fixtures" }
+starknet-types-core = { workspace = true, features = ["hash"] }
 test-log = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 warp = { workspace = true }

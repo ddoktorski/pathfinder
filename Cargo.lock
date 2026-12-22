@@ -8983,6 +8983,7 @@ dependencies = [
  "starknet-gateway-client",
  "starknet-gateway-test-fixtures",
  "starknet-gateway-types",
+ "starknet-types-core",
  "starknet_api 0.21.0-rc.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "sysinfo",
  "tempfile",
