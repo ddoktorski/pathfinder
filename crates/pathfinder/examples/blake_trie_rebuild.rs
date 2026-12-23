@@ -321,12 +321,18 @@ fn load_metadata(conn: &rusqlite::Connection) -> anyhow::Result<Metadata> {
 
 /// Classes trie leaves: the latest compiled class hash of every declared
 /// Sierra class (compiled class hash migrations add newer rows).
+///
+/// A reorg that reverts a declaration only clears the class's
+/// `class_definitions.block_number`, and leaves its `casm_class_hashes` row, so
+/// only classes with a declaration block count.
 fn load_classes(conn: &rusqlite::Connection) -> anyhow::Result<HashMap<Felt, Felt>> {
     let mut classes = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT hash, compiled_class_hash FROM casm_class_hashes
-         WHERE block_number IS NOT NULL
-         ORDER BY hash, block_number",
+        "SELECT ch.hash, ch.compiled_class_hash
+         FROM casm_class_hashes ch
+         JOIN class_definitions cd ON cd.hash = ch.hash
+         WHERE ch.block_number IS NOT NULL AND cd.block_number IS NOT NULL
+         ORDER BY ch.hash, ch.block_number",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1429,6 +1435,7 @@ mod tests {
             assert_eq!(contract.stored_root, Some(contract.root));
         }
         assert!(!report.to_markdown().contains("MISMATCH"));
+        let report_root = report.root;
 
         // Blake2s gives a different root, and persisting writes every node,
         // also when it is written in many small subtrees.
@@ -1515,6 +1522,34 @@ mod tests {
             "{check}"
         );
         let raw = rusqlite::Connection::open(&db).unwrap();
+
+        // A declaration reverted by a reorg leaves a `casm_class_hashes` row
+        // and clears the class's declaration block; it is not a leaf.
+        let reverted = Felt::from_u64(0xdead);
+        raw.execute(
+            "INSERT INTO class_definitions (hash, block_number) VALUES (?, NULL)",
+            [reverted.as_be_bytes().as_slice()],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO casm_class_hashes (hash, block_number, compiled_class_hash) VALUES (?, \
+             1, ?)",
+            rusqlite::params![
+                reverted.as_be_bytes().as_slice(),
+                Felt::from_u64(9).as_be_bytes().as_slice()
+            ],
+        )
+        .unwrap();
+        let check = check_classes(&db).unwrap();
+        assert!(
+            check.contains("| Computed classes missing from the stored trie | 0 |"),
+            "{check}"
+        );
+        assert_eq!(
+            rebuild::<Legacy>(&db, None, FLUSH_NODES).unwrap().root,
+            report_root
+        );
+
         let (sierra, casm): (Vec<u8>, Vec<u8>) = raw
             .query_row(
                 "SELECT hash, compiled_class_hash FROM casm_class_hashes LIMIT 1",
