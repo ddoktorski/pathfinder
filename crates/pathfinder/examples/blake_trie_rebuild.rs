@@ -57,6 +57,7 @@ use pathfinder_merkle_tree::contract_state::calculate_contract_state_hash;
 #[cfg(doc)]
 use pathfinder_merkle_tree::tree::MerkleTree;
 use pathfinder_storage::{Node, NodeRef, RootIndexUpdate, TrieStorageIndex, TrieUpdate};
+use rusqlite::OptionalExtension;
 use starknet_types_core::felt::Felt as CoreFelt;
 use starknet_types_core::hash::{Blake2Felt252, StarkHash};
 
@@ -775,11 +776,34 @@ fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>, flush_nodes: usize) -> anyh
     let writer_wait_time = started.elapsed();
 
     storage_tries.sort_by_key(|t| std::cmp::Reverse(t.leaves));
+    // Roots pathfinder stored for the latest block, to compare against when
+    // the scheme is the one pathfinder uses.
+    let is_legacy = S::NAME == Legacy::NAME;
     let largest = storage_tries
         .iter()
         .take(10)
-        .map(|trie| (trie.address, trie.leaves, trie.time))
-        .collect();
+        .map(|trie| -> anyhow::Result<LargestContract> {
+            Ok(LargestContract {
+                address: trie.address,
+                leaves: trie.leaves,
+                time: trie.time,
+                root: trie.root,
+                stored_root: if is_legacy {
+                    stored_contract_root(&conn, trie.address)?
+                } else {
+                    None
+                },
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let (stored_contracts_root, stored_class_root) = if is_legacy {
+        (
+            stored_root(&conn, "trie_storage", "storage_roots")?,
+            stored_root(&conn, "trie_class", "class_roots")?,
+        )
+    } else {
+        (None, None)
+    };
 
     Ok(Report {
         scheme: S::NAME,
@@ -801,9 +825,60 @@ fn rebuild<S: Scheme>(db: &Path, out: Option<&Path>, flush_nodes: usize) -> anyh
         storage_tries_nodes: storage_tries.iter().map(|t| t.nodes).sum(),
         contracts_trie_nodes,
         classes_trie_nodes,
+        contracts_root: storage_root,
+        class_root,
+        stored_contracts_root,
+        stored_class_root,
         root,
         header_state_commitment: metadata.header_state_commitment,
     })
+}
+
+/// Hash of the latest root pathfinder stored in `trie_table`, whose root
+/// indices are in `roots_table`.
+fn stored_root(
+    conn: &rusqlite::Connection,
+    trie_table: &str,
+    roots_table: &str,
+) -> anyhow::Result<Option<Felt>> {
+    let hash: Option<Vec<u8>> = conn
+        .query_row(
+            &format!(
+                "SELECT hash FROM {trie_table} WHERE idx = (SELECT root_index FROM {roots_table} \
+                 ORDER BY block_number DESC LIMIT 1)"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("Reading the stored root from {trie_table}"))?;
+    hash.as_deref().map(felt).transpose()
+}
+
+/// Hash of the latest storage root pathfinder stored for `address`.
+fn stored_contract_root(
+    conn: &rusqlite::Connection,
+    address: Felt,
+) -> anyhow::Result<Option<Felt>> {
+    let hash: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT hash FROM trie_contracts WHERE idx = (SELECT root_index FROM contract_roots \
+             WHERE contract_address = ? ORDER BY block_number DESC LIMIT 1)",
+            [address.as_be_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("Reading the stored storage root of {address}"))?;
+    hash.as_deref().map(felt).transpose()
+}
+
+struct LargestContract {
+    address: Felt,
+    leaves: usize,
+    time: Duration,
+    root: Felt,
+    /// The root pathfinder stored, for the legacy scheme.
+    stored_root: Option<Felt>,
 }
 
 struct StorageTrieResult {
@@ -828,8 +903,7 @@ struct Report {
     contracts_without_class: usize,
     storage_leaves: usize,
     classes: usize,
-    /// `(address, storage leaves, storage trie build time)`.
-    largest: Vec<(Felt, usize, Duration)>,
+    largest: Vec<LargestContract>,
     load_time: Duration,
     storage_tries_time: Duration,
     contracts_trie_time: Duration,
@@ -839,8 +913,25 @@ struct Report {
     storage_tries_nodes: usize,
     contracts_trie_nodes: usize,
     classes_trie_nodes: usize,
+    /// Root of the contracts trie (the storage commitment).
+    contracts_root: Felt,
+    /// Root of the classes trie (the class commitment).
+    class_root: Felt,
+    /// The contracts trie root pathfinder stored, for the legacy scheme.
+    stored_contracts_root: Option<Felt>,
+    /// The classes trie root pathfinder stored, for the legacy scheme.
+    stored_class_root: Option<Felt>,
     root: Felt,
     header_state_commitment: Felt,
+}
+
+/// Renders a stored root and whether it equals the computed one.
+fn stored_cells(computed: Felt, stored: Option<Felt>) -> String {
+    match stored {
+        Some(stored) if stored == computed => format!("{stored} | match"),
+        Some(stored) => format!("{stored} | MISMATCH"),
+        None => "n/a | n/a".to_owned(),
+    }
 }
 
 impl Report {
@@ -924,11 +1015,37 @@ impl Report {
 
         let _ = writeln!(
             s,
-            "\n| Largest contract | Storage leaves | Storage trie seconds |\n|---|---|---|"
+            "\n| Largest contract | Storage leaves | Storage trie seconds | Storage root | Stored \
+             storage root | Check |\n|---|---|---|---|---|---|"
         );
-        for (address, leaves, time) in &self.largest {
-            let _ = writeln!(s, "| {address} | {leaves} | {} |", secs(*time));
+        for c in &self.largest {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} | {} |",
+                c.address,
+                c.leaves,
+                secs(c.time),
+                c.root,
+                stored_cells(c.root, c.stored_root)
+            );
         }
+
+        let _ = writeln!(
+            s,
+            "\n| Trie root | Computed | Stored by pathfinder | Check |\n|---|---|---|---|"
+        );
+        let _ = writeln!(
+            s,
+            "| Contracts trie | {} | {} |",
+            self.contracts_root,
+            stored_cells(self.contracts_root, self.stored_contracts_root)
+        );
+        let _ = writeln!(
+            s,
+            "| Classes trie | {} | {} |",
+            self.class_root,
+            stored_cells(self.class_root, self.stored_class_root)
+        );
 
         let _ = writeln!(s, "\n| Root | Value |\n|---|---|");
         let _ = writeln!(s, "| Computed | {} |", self.root);
@@ -977,6 +1094,13 @@ mod tests {
         assert!(report.storage_leaves > 0);
         assert!(report.classes > 0);
         assert_eq!(report.root, report.header_state_commitment);
+        assert_eq!(report.stored_contracts_root, Some(report.contracts_root));
+        assert_eq!(report.stored_class_root, Some(report.class_root));
+        assert!(!report.largest.is_empty());
+        for contract in &report.largest {
+            assert_eq!(contract.stored_root, Some(contract.root));
+        }
+        assert!(!report.to_markdown().contains("MISMATCH"));
 
         // Blake2s gives a different root, and persisting writes every node,
         // also when it is written in many small subtrees.
