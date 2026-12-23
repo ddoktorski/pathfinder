@@ -21,6 +21,11 @@
 //! `cargo run --release -p pathfinder --example blake_trie_rebuild --
 //! <db.sqlite> <legacy|blake2s> [out.sqlite]`
 //!
+//! `<db.sqlite> check-classes` instead compares the classes trie built from the
+//! flat state with the one pathfinder stored, class by class, and prints the
+//! classes that differ with every compiled class hash known for them and
+//! whether it gives the stored hash (takes seconds).
+//!
 //! The source database is opened read-only. If `out.sqlite` is given, it must
 //! not exist yet; all trie nodes are written to it, to also measure the cost
 //! of persisting them. Set `RAYON_NUM_THREADS` to limit the number of threads.
@@ -37,6 +42,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use bitvec::prelude::{BitSlice, BitVec, Msb0};
 use pathfinder_common::hash::{FeltHash, PedersenHash, PoseidonHash};
 use pathfinder_common::{
     calculate_class_commitment_leaf_hash,
@@ -56,7 +62,14 @@ use pathfinder_crypto::Felt;
 use pathfinder_merkle_tree::contract_state::calculate_contract_state_hash;
 #[cfg(doc)]
 use pathfinder_merkle_tree::tree::MerkleTree;
-use pathfinder_storage::{Node, NodeRef, RootIndexUpdate, TrieStorageIndex, TrieUpdate};
+use pathfinder_storage::{
+    Node,
+    NodeRef,
+    RootIndexUpdate,
+    StoredNode,
+    TrieStorageIndex,
+    TrieUpdate,
+};
 use rusqlite::OptionalExtension;
 use starknet_types_core::felt::Felt as CoreFelt;
 use starknet_types_core::hash::{Blake2Felt252, StarkHash};
@@ -64,11 +77,17 @@ use starknet_types_core::hash::{Blake2Felt252, StarkHash};
 const RESULTS_FILE: &str = "blake_rebuild_results";
 
 fn main() -> anyhow::Result<()> {
-    const USAGE: &str = "Usage: blake_trie_rebuild <db.sqlite> <legacy|blake2s> [out.sqlite]";
+    const USAGE: &str =
+        "Usage: blake_trie_rebuild <db.sqlite> <legacy|blake2s|check-classes> [out.sqlite]";
     let mut args = std::env::args().skip(1);
     let db = PathBuf::from(args.next().context(USAGE)?);
     let scheme = args.next().context(USAGE)?;
     let out = args.next().map(PathBuf::from);
+
+    if scheme == "check-classes" {
+        println!("{}", check_classes(&db)?);
+        return Ok(());
+    }
 
     let report = match scheme.as_str() {
         "legacy" => rebuild::<Legacy>(&db, out.as_deref(), FLUSH_NODES)?,
@@ -288,23 +307,7 @@ fn load_metadata(conn: &rusqlite::Connection) -> anyhow::Result<Metadata> {
         }
     }
 
-    // Classes trie leaves: the latest compiled class hash of every declared
-    // Sierra class (compiled class hash migrations add newer rows).
-    let mut classes: HashMap<Felt, Felt> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT hash, compiled_class_hash FROM casm_class_hashes
-             WHERE block_number IS NOT NULL
-             ORDER BY hash, block_number",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            classes.insert(
-                felt(row.get_ref(0)?.as_blob()?)?,
-                felt(row.get_ref(1)?.as_blob()?)?,
-            );
-        }
-    }
+    let classes = load_classes(conn)?;
 
     Ok(Metadata {
         tip: BlockNumber::new(u64::try_from(tip)?).context("Block number out of range")?,
@@ -314,6 +317,25 @@ fn load_metadata(conn: &rusqlite::Connection) -> anyhow::Result<Metadata> {
         contracts,
         classes: classes.into_iter().collect(),
     })
+}
+
+/// Classes trie leaves: the latest compiled class hash of every declared
+/// Sierra class (compiled class hash migrations add newer rows).
+fn load_classes(conn: &rusqlite::Connection) -> anyhow::Result<HashMap<Felt, Felt>> {
+    let mut classes = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT hash, compiled_class_hash FROM casm_class_hashes
+         WHERE block_number IS NOT NULL
+         ORDER BY hash, block_number",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        classes.insert(
+            felt(row.get_ref(0)?.as_blob()?)?,
+            felt(row.get_ref(1)?.as_blob()?)?,
+        );
+    }
+    Ok(classes)
 }
 
 fn contract_address(contract_by_id: &HashMap<i64, Felt>, id: i64) -> anyhow::Result<Felt> {
@@ -500,6 +522,13 @@ struct WriteRequest {
     reply: Option<SyncSender<TrieStorageIndex>>,
 }
 
+/// Hash of an edge node with `path` above a child with hash `child`.
+fn edge_hash<H: FeltHash>(child: Felt, path: &BitSlice<u8, Msb0>) -> anyhow::Result<Felt> {
+    let mut length = [0u8; 32];
+    length[31] = u8::try_from(path.len())?;
+    Ok(H::hash(child, Felt::from_bits(path)?) + Felt::from_be_bytes(length)?)
+}
+
 struct TrieBuilder<'a, H> {
     trie: Trie,
     sink: Option<&'a SyncSender<WriteRequest>>,
@@ -537,10 +566,7 @@ impl<H: FeltHash> TrieBuilder<'_, H> {
         let (hash, node) = if common > 0 {
             let path = first[depth..depth + common].to_bitvec();
             let (child_hash, child) = self.subtree(leaves, depth + common)?;
-            let mut length = [0u8; 32];
-            length[31] = common as u8;
-            let hash = H::hash(child_hash, Felt::from_bits(&path)?)
-                + Felt::from_be_bytes(length).expect("Length fits in a felt");
+            let hash = edge_hash::<H>(child_hash, &path)?;
             let node = match child {
                 None => Node::LeafEdge { path },
                 Some(child) => Node::Edge { child, path },
@@ -890,6 +916,308 @@ struct StorageTrieResult {
 }
 
 // ---------------------------------------------------------------------------
+// Classes trie check
+// ---------------------------------------------------------------------------
+
+/// Compares the classes trie built from `casm_class_hashes` with the classes
+/// trie pathfinder stored for the latest block, class by class.
+///
+/// The stored trie holds node hashes but no leaf values, so each class is
+/// checked through the node right above its leaf: an edge node over one leaf
+/// or a binary node over two. Every class whose computed leaf does not give the
+/// stored hash is listed with its `casm_class_hashes` rows, its
+/// `casm_class_hashes_v2` hash and which of those compiled class hashes would
+/// give the stored hash.
+fn check_classes(db: &Path) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+
+    type H = <Legacy as Scheme>::ClassHash;
+    let leaf = |casm: Felt| calculate_class_commitment_leaf_hash(CasmHash(casm)).0;
+
+    let conn = open(db)?;
+    let tip: i64 = conn.query_row("SELECT MAX(number) FROM block_headers", [], |row| {
+        row.get(0)
+    })?;
+    let tip = BlockNumber::new(u64::try_from(tip)?).context("Block number out of range")?;
+    let classes = load_classes(&conn)?;
+    let (computed_root, _) = build_trie::<H>(
+        classes
+            .iter()
+            .map(|(sierra, casm)| (path_key(*sierra), leaf(*casm)))
+            .collect(),
+        Trie::Classes,
+        None,
+        FLUSH_NODES,
+    )?;
+
+    // The stored trie is read with this read-only connection, not with
+    // pathfinder_storage's storage manager: opening that loads the event
+    // filters, whose size depends on cargo features.
+    let root: i64 = conn
+        .query_row(
+            "SELECT root_index FROM class_roots WHERE block_number <= ? ORDER BY block_number \
+             DESC LIMIT 1",
+            [i64::try_from(tip.get())?],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .context("No stored classes trie root")?;
+    let mut node_stmt = conn.prepare("SELECT data, hash FROM trie_class WHERE idx = ?")?;
+    let mut read_node = |index: i64| -> anyhow::Result<(StoredNode, Felt)> {
+        let (data, hash) = node_stmt
+            .query_row([index], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()?
+            .with_context(|| format!("Missing stored node {index}"))?;
+        Ok((decode_node(&data)?, felt(&hash)?))
+    };
+    let stored_root = read_node(root)?.1;
+
+    // Walks the stored trie. A class is `Some(true)` when its computed leaf
+    // gives the stored hash above it, `Some(false)` when it does not, and
+    // `None` when the class has no computed leaf.
+    let mut stored: HashMap<Felt, Option<bool>> = HashMap::new();
+    // The stored node above each class, to test other compiled class hashes.
+    let mut above: HashMap<Felt, Above> = HashMap::new();
+    let mut stack = vec![(root, BitVec::<u8, Msb0>::new())];
+    while let Some((index, prefix)) = stack.pop() {
+        let (node, hash) = read_node(index)?;
+        match node {
+            StoredNode::Binary { left, right } => {
+                for (child, bit) in [(left, false), (right, true)] {
+                    let mut path = prefix.clone();
+                    path.push(bit);
+                    stack.push((child.to_i64(), path));
+                }
+            }
+            StoredNode::Edge { child, path } => {
+                let mut full = prefix;
+                full.extend_from_bitslice(&path);
+                stack.push((child.to_i64(), full));
+            }
+            StoredNode::LeafEdge { path } => {
+                let mut full = prefix;
+                full.extend_from_bitslice(&path);
+                let sierra = Felt::from_bits(&full)?;
+                let ok = match classes.get(&sierra) {
+                    Some(casm) => Some(edge_hash::<H>(leaf(*casm), &path)? == hash),
+                    None => None,
+                };
+                stored.insert(sierra, ok);
+                above.insert(sierra, Above::Edge { path, hash });
+            }
+            StoredNode::LeafBinary => {
+                let sierras = [false, true]
+                    .map(|bit| {
+                        let mut full = prefix.clone();
+                        full.push(bit);
+                        Felt::from_bits(&full)
+                    })
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                let leaves: Vec<_> = sierras.iter().map(|s| classes.get(s).copied()).collect();
+                let ok = match (leaves[0], leaves[1]) {
+                    (Some(l), Some(r)) => Some(H::hash(leaf(l), leaf(r)) == hash),
+                    _ => None,
+                };
+                for (side, (sierra, casm)) in sierras.iter().zip(&leaves).enumerate() {
+                    // With a sibling missing, only the class that has a leaf
+                    // is known to be fine or not; report both as unknown.
+                    stored.insert(*sierra, casm.and(ok));
+                    above.insert(
+                        *sierra,
+                        Above::Binary {
+                            right: side == 1,
+                            sibling: leaves[1 - side].map(leaf),
+                            hash,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut wrong: Vec<Felt> = stored
+        .iter()
+        .filter(|(_, ok)| **ok == Some(false))
+        .map(|(sierra, _)| *sierra)
+        .collect();
+    let mut only_stored: Vec<Felt> = stored
+        .iter()
+        .filter(|(_, ok)| ok.is_none())
+        .map(|(sierra, _)| *sierra)
+        .collect();
+    let mut only_computed: Vec<Felt> = classes
+        .keys()
+        .filter(|sierra| !stored.contains_key(sierra))
+        .copied()
+        .collect();
+    wrong.sort();
+    only_stored.sort();
+    only_computed.sort();
+
+    let mut s = String::new();
+    let _ = writeln!(s, "## check-classes at block {tip}\n");
+    let _ = writeln!(s, "| | Value |\n|---|---|");
+    let _ = writeln!(s, "| Computed root | {computed_root} |");
+    let _ = writeln!(s, "| Stored root | {stored_root} |");
+    let _ = writeln!(s, "| Computed classes | {} |", classes.len());
+    let _ = writeln!(s, "| Stored classes | {} |", stored.len());
+    let _ = writeln!(s, "| Classes with a different leaf | {} |", wrong.len());
+    let _ = writeln!(
+        s,
+        "| Stored classes without a computed leaf (or next to one) | {} |",
+        only_stored.len()
+    );
+    let _ = writeln!(
+        s,
+        "| Computed classes missing from the stored trie | {} |",
+        only_computed.len()
+    );
+
+    // Details of each differing class: every compiled class hash the database
+    // knows for it, and whether it gives the stored hash.
+    let mut history = conn.prepare(
+        "SELECT block_number, compiled_class_hash FROM casm_class_hashes WHERE hash = ? ORDER BY \
+         block_number",
+    )?;
+    let mut v2 =
+        conn.prepare("SELECT compiled_class_hash FROM casm_class_hashes_v2 WHERE hash = ?")?;
+    // Whether `casm` as the compiled class hash of `sierra` gives the stored
+    // hash: "yes", "no", or "?" when the sibling leaf is unknown.
+    let gives_stored = |sierra: &Felt, casm: Felt| -> anyhow::Result<&'static str> {
+        let matches = match above.get(sierra) {
+            None => return Ok("?"),
+            Some(Above::Edge { path, hash }) => edge_hash::<H>(leaf(casm), path)? == *hash,
+            Some(Above::Binary { sibling: None, .. }) => return Ok("?"),
+            Some(Above::Binary {
+                right,
+                sibling: Some(sibling),
+                hash,
+            }) => {
+                let (l, r) = if *right {
+                    (*sibling, leaf(casm))
+                } else {
+                    (leaf(casm), *sibling)
+                };
+                H::hash(l, r) == *hash
+            }
+        };
+        Ok(if matches { "yes" } else { "no" })
+    };
+    let mut declared = conn.prepare("SELECT block_number FROM class_definitions WHERE hash = ?")?;
+    for (title, list) in [
+        ("Classes with a different leaf", &wrong),
+        ("Stored classes without a computed leaf", &only_stored),
+        (
+            "Computed classes missing from the stored trie",
+            &only_computed,
+        ),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            s,
+            "\n### {title} (first 50 of {})\n\nEach compiled class hash is followed by whether it \
+             gives the stored hash.\n\n| Class | Declared at | casm_class_hashes (block: hash) | \
+             casm_class_hashes_v2 |\n|---|---|---|---|",
+            list.len()
+        );
+        for sierra in list.iter().take(50) {
+            let key = sierra.as_be_bytes().as_slice();
+            let rows = history
+                .query_map([key], |row| {
+                    Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(block, casm)| {
+                    let block = block.map_or("NULL".to_owned(), |b| b.to_string());
+                    let casm = felt(&casm)?;
+                    Ok(format!("{block}: {casm} ({})", gives_stored(sierra, casm)?))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let v2 = v2
+                .query_row([key], |row| row.get::<_, Vec<u8>>(0))
+                .optional()?
+                .as_deref()
+                .map(felt)
+                .transpose()?
+                .map(|h| -> anyhow::Result<String> {
+                    Ok(format!("{h} ({})", gives_stored(sierra, h)?))
+                })
+                .transpose()?
+                .unwrap_or_else(|| "none".to_owned());
+            let declared = declared
+                .query_row([key], |row| row.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten()
+                .map_or("unknown".to_owned(), |b| b.to_string());
+            let _ = writeln!(
+                s,
+                "| {sierra} | {declared} | {} | {v2} |",
+                rows.join("<br>")
+            );
+        }
+    }
+    Ok(s)
+}
+
+/// Decodes a trie node as pathfinder stores it: bincode, with an edge's path
+/// as bytes followed by its length in bits.
+fn decode_node(data: &[u8]) -> anyhow::Result<StoredNode> {
+    #[derive(bincode::Decode)]
+    enum Serde {
+        Binary {
+            left: TrieStorageIndex,
+            right: TrieStorageIndex,
+        },
+        Edge {
+            child: TrieStorageIndex,
+            path: Vec<u8>,
+        },
+        LeafBinary,
+        LeafEdge {
+            path: Vec<u8>,
+        },
+    }
+
+    let path = |mut bytes: Vec<u8>| -> anyhow::Result<BitVec<u8, Msb0>> {
+        let length = bytes.pop().context("Edge path length missing")?;
+        let mut path = BitVec::from_vec(bytes);
+        path.resize(usize::from(length), false);
+        Ok(path)
+    };
+    let (node, _): (Serde, _) = bincode::decode_from_slice(data, bincode::config::standard())
+        .context("Decoding a stored trie node")?;
+    Ok(match node {
+        Serde::Binary { left, right } => StoredNode::Binary { left, right },
+        Serde::Edge { child, path: bytes } => StoredNode::Edge {
+            child,
+            path: path(bytes)?,
+        },
+        Serde::LeafBinary => StoredNode::LeafBinary,
+        Serde::LeafEdge { path: bytes } => StoredNode::LeafEdge { path: path(bytes)? },
+    })
+}
+
+/// The stored node right above a class's leaf.
+enum Above {
+    /// An edge node with `path` over the leaf.
+    Edge { path: BitVec<u8, Msb0>, hash: Felt },
+    /// A binary node over the leaf (on the `right` side or not) and its
+    /// sibling, whose computed leaf is `sibling` if the class is known.
+    Binary {
+        right: bool,
+        sibling: Option<Felt>,
+        hash: Felt,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
 
@@ -1174,6 +1502,45 @@ mod tests {
             }
         }
         assert!(checked > 0);
+
+        // The classes check finds no difference, and finds a class whose
+        // latest compiled class hash is not the one in the stored trie.
+        let check = check_classes(&db).unwrap();
+        assert!(
+            check.contains("| Classes with a different leaf | 0 |"),
+            "{check}"
+        );
+        assert!(
+            check.contains("| Computed classes missing from the stored trie | 0 |"),
+            "{check}"
+        );
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let (sierra, casm): (Vec<u8>, Vec<u8>) = raw
+            .query_row(
+                "SELECT hash, compiled_class_hash FROM casm_class_hashes LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        raw.execute(
+            "INSERT INTO casm_class_hashes (hash, block_number, compiled_class_hash) VALUES (?, \
+             1000000, ?)",
+            rusqlite::params![sierra, Felt::from_u64(7).as_be_bytes().as_slice()],
+        )
+        .unwrap();
+        let check = check_classes(&db).unwrap();
+        assert!(
+            check.contains("| Classes with a different leaf | 1 |"),
+            "{check}"
+        );
+        assert!(
+            check.contains(&format!("{} (yes)", felt(&casm).unwrap())),
+            "{check}"
+        );
+        assert!(
+            check.contains(&format!("1000000: {} (no)", Felt::from_u64(7))),
+            "{check}"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
